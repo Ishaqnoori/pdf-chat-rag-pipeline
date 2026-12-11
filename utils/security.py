@@ -95,6 +95,7 @@ class RateLimiter:
         self._blocked_until: dict[str, float] = {}  # app-wide pauses, e.g. a model the provider rate-limited
         self._lock = threading.Lock()
         self._dirty, self._last_save = False, 0.0
+        self._flush_timer = None  # a save scheduled for counts made between regular saves
 
     # ---- persistence (so limits survive restarts and redeploys)
     def export(self) -> dict:
@@ -114,15 +115,32 @@ class RateLimiter:
                     self._blocked_until[b["k"]] = b["until"]
 
     def _changed(self):
-        """Marks counters as changed and saves them in the background if it's been a while."""
-        self._dirty = True
-        if time.time() - self._last_save < self.SAVE_EVERY:
-            return
+        """
+        Marks counters as changed and saves them at most every SAVE_EVERY seconds. A change made soon
+        after a save schedules one more save for later, so the last counts are never left unsaved
+        (otherwise a restart could lose them and give those questions back for free).
+        """
+        with self._lock:
+            self._dirty = True
+            wait = self.SAVE_EVERY - (time.time() - self._last_save)
+            if wait > 0:
+                if self._flush_timer is None:
+                    self._flush_timer = threading.Timer(wait, self._flush)
+                    self._flush_timer.daemon = True
+                    self._flush_timer.start()
+                return
+        # Save off the request thread: a slow Firestore call must never stall the page.
+        threading.Thread(target=self._flush, daemon=True).start()
+
+    def _flush(self):
         from utils import store  # lazy: store imports this module
-        if not store.enabled():
-            return
-        self._dirty, self._last_save = False, time.time()
-        store.save_in_background(store.save_limits, self.export())
+        with self._lock:
+            self._flush_timer = None
+            if not self._dirty:
+                return
+            self._dirty, self._last_save = False, time.time()
+        if store.enabled():
+            store.save_limits(self.export())
 
     def block(self, name: str, seconds: float):
         with self._lock:
