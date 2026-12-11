@@ -45,11 +45,22 @@ def _client():
         log.info("Firestore not configured: running in memory only")
         return None
     try:
+        from google.auth.exceptions import RefreshError, TransportError
+        from google.auth.transport.requests import Request
         from google.cloud import firestore
         from google.oauth2 import service_account
 
-        creds = service_account.Credentials.from_service_account_info(info)
+        scopes = ["https://www.googleapis.com/auth/datastore"]
+        creds = service_account.Credentials.from_service_account_info(info, scopes=scopes)
+        # Check the key once, up front. A deleted or disabled key otherwise makes every database call
+        # retry for minutes, which freezes the page.
+        creds.refresh(Request())
         return firestore.Client(project=info.get("project_id"), credentials=creds)
+    except (RefreshError, TransportError) as e:
+        log.error("Firestore key rejected (%s). Was it deleted or disabled? Create a new key for the service "
+                  "account and save it as firebase-service-account.json. Running in memory only.",
+                  str(e).split(",")[0][:120])
+        return None
     except Exception:
         log.exception("Firestore connection failed: running in memory only")
         return None
@@ -57,6 +68,16 @@ def _client():
 
 def enabled() -> bool:
     return _client() is not None
+
+
+_logged: set[str] = set()
+
+
+def _log_once(message: str):
+    """Logs a setup problem once instead of a traceback on every database call."""
+    if message not in _logged:
+        _logged.add(message)
+        log.error(message)
 
 
 def _safe(default=None):
@@ -67,8 +88,12 @@ def _safe(default=None):
                 return default
             try:
                 return fn(*a, **k)
-            except Exception:
-                log.exception("Firestore %s failed", fn.__name__)
+            except Exception as e:
+                if "PermissionDenied" in type(e).__name__ or "403" in str(e)[:20]:
+                    _log_once("Firestore permission denied: give the service account in "
+                              "firebase-service-account.json the 'Cloud Datastore User' role (Google Cloud > IAM).")
+                else:
+                    log.exception("Firestore %s failed", fn.__name__)
                 return default
         return inner
     return wrap
