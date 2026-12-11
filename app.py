@@ -661,7 +661,7 @@ else:
             st.download_button("Export chat", chat_as_markdown(), file_name="chat.md", mime="text/markdown",
                                key="export", icon=":material/download:")
 
-    with getattr(st, "_bottom", None) or st.container():  # pinned to the bottom like a chat app
+    with getattr(st, "bottom", None) or st.container():  # pinned to the bottom like a chat app
         submission = composer("composer_bottom", "Ask anything")
 
 if submission:
