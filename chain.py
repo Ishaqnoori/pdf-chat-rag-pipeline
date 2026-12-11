@@ -3,7 +3,6 @@ import re
 from langchain_core.output_parsers import StrOutputParser
 from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
 from langchain_core.runnables import RunnableGenerator, RunnableLambda, RunnablePassthrough
-from langchain_core.runnables.history import RunnableWithMessageHistory
 
 from utils.citations import format_docs_with_citations
 from utils.llm import MAX_REWRITE_TOKENS, REWRITE_MODEL, get_llm
@@ -60,17 +59,18 @@ clean_output = RunnableLambda(_strip_reasoning)
 clean_stream = RunnableGenerator(_strip_reasoning_stream)  # works for both .invoke() and .stream()
 
 
-def get_conversational_chain(retriever, get_session_history, model_name=None):
+def get_conversational_chain(retriever, model_name=None):
     """
     Builds an LCEL conversational retrieval chain (Groq for generation).
 
     Args:
         retriever: The LangChain retriever object.
-        get_session_history: Callable that returns a BaseChatMessageHistory.
         model_name: Groq model id; defaults to GROQ_MODEL / DEFAULT_GROQ_MODEL.
 
     Returns:
-        Runnable: The LCEL chain wrapped with history.
+        Runnable: takes {"question": str, "chat_history": list of messages} and returns
+        {"docs", "answer", ...}. The caller keeps the history and adds each question and
+        answer to it after a successful run.
     """
     if retriever is None:
         raise ValueError("Retriever is None — process a PDF before building the chain.")
@@ -162,15 +162,4 @@ def get_conversational_chain(retriever, get_session_history, model_name=None):
     answer_chain = qa_prompt | llm | StrOutputParser() | clean_stream
 
     # Final chain returns a dict with 'docs' and 'answer'
-    conversational_rag_chain = trim_history | retrieval | format_docs | RunnablePassthrough.assign(answer=answer_chain)
-
-    # Wrap with history
-    chain_with_history = RunnableWithMessageHistory(
-        conversational_rag_chain,
-        get_session_history,
-        input_messages_key="question",
-        history_messages_key="chat_history",
-        output_messages_key="answer"
-    )
-
-    return chain_with_history
+    return trim_history | retrieval | format_docs | RunnablePassthrough.assign(answer=answer_chain)

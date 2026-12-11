@@ -8,7 +8,7 @@ import uuid
 
 import streamlit as st
 from dotenv import load_dotenv
-from langchain_core.chat_history import InMemoryChatMessageHistory
+from langchain_core.messages import AIMessage, HumanMessage
 
 st.set_page_config(
     page_title="Ask your PDF",
@@ -97,15 +97,11 @@ MAX_TOTAL_CHUNKS = 4000  # keeps a multi-PDF chat as fast as one large PDF
 for k, v in {"messages": [], "retriever": None, "doc_name": None, "docs": [], "to_answer": None,
              "answer_model": None, "answer_receipt": None, "chats": {}}.items():
     st.session_state.setdefault(k, v)
-st.session_state.setdefault("chat_history_store", InMemoryChatMessageHistory())
+st.session_state.setdefault("chat_history_store", [])  # the model's short-term memory: chat messages
 st.session_state.setdefault("chat_id", uuid.uuid4().hex)
 st.session_state.setdefault("view", "chat")          # "chat" or "settings"
 st.session_state.setdefault("settings_tab", "usage")  # usage, account, privacy, terms, admin
 USER_KEY = user["uid"] or user["email"]
-
-
-def get_session_history(session_id: str):
-    return st.session_state.chat_history_store
 
 
 def chat_title(messages) -> str:
@@ -161,9 +157,9 @@ def require_terms():
 require_terms()
 
 
-def history_from(messages: list) -> InMemoryChatMessageHistory:
+def history_from(messages: list) -> list:
     """Rebuilds the model's short-term memory (last 3 exchanges) from saved messages."""
-    history = InMemoryChatMessageHistory()
+    history = []
     pairs, question = [], None
     for m in messages:
         if m["role"] == "user" and m.get("content"):
@@ -172,8 +168,7 @@ def history_from(messages: list) -> InMemoryChatMessageHistory:
             pairs.append((question, m["content"]))
             question = None
     for q, a in pairs[-3:]:
-        history.add_user_message(q)
-        history.add_ai_message(a)
+        history += [HumanMessage(q), AIMessage(a)]
     return history
 
 
@@ -224,7 +219,7 @@ def reset_current_chat():
     st.session_state.doc_name = None
     st.session_state.docs = []
     st.session_state.to_answer = None
-    st.session_state.chat_history_store = InMemoryChatMessageHistory()  # new object: old chats keep theirs
+    st.session_state.chat_history_store = []  # new list: old chats keep theirs
     st.session_state.chat_id = uuid.uuid4().hex
     st.session_state.doc_names = []
 
@@ -255,7 +250,7 @@ def open_chat(chat_id: str):
     chat = st.session_state.chats[chat_id]
     defaults = {"messages": [], "retriever": None, "doc_name": None, "docs": []}
     for f in CHAT_FIELDS:
-        st.session_state[f] = chat.get(f, defaults.get(f, InMemoryChatMessageHistory()))
+        st.session_state[f] = chat.get(f, defaults.get(f, []))
     st.session_state.to_answer = None
     st.session_state.chat_id = chat_id
     st.session_state.doc_names = chat.get("doc_names", [])
@@ -309,15 +304,15 @@ def stream_answer(question: str, model: str):
     """
     Streams the answer from `model` only (never another one). If the provider says the model is over
     its limit, the model is paused app-wide until the provider's reset time and the user is refunded.
-    Returns (text, retrieved_docs, seconds).
+    Returns (text, retrieved_docs, seconds, ok); ok is False when no answer was generated.
     """
     box = st.empty()
     box.markdown('<p class="thinking">Thinking…</p>', unsafe_allow_html=True)
-    text, docs, last_draw = "", [], 0.0
+    text, docs, last_draw, ok = "", [], 0.0, True
     started = time.perf_counter()
-    chain = get_conversational_chain(st.session_state.retriever, get_session_history, model)
+    chain = get_conversational_chain(st.session_state.retriever, model)
     try:
-        for chunk in chain.stream({"question": question}, config={"configurable": {"session_id": "default"}}):
+        for chunk in chain.stream({"question": question, "chat_history": list(st.session_state.chat_history_store)}):
             docs = chunk.get("docs", docs)
             piece = chunk.get("answer")
             if piece:
@@ -336,13 +331,13 @@ def stream_answer(question: str, model: str):
         else:
             log.exception("Answer generation failed")
             text = "I couldn't get an answer just now. Please try again."
-        docs = []
+        docs, ok = [], False
     box.empty()
     seconds = time.perf_counter() - started
     stats().record_answer(model, seconds, ok=bool(docs))  # for the owner's Admin page
     log.info("answer model=%s seconds=%.2f chars=%d chunks=%d",  # observability, server log only
              model, seconds, len(text), len(docs))
-    return text, docs, seconds
+    return text, docs, seconds, ok
 
 
 def save_feedback(index: int, key: str):
@@ -395,8 +390,7 @@ def regenerate_last():
         return say(result)  # keep the old answer if we can't make a new one
     st.session_state.answer_model, st.session_state.answer_receipt = st.session_state.model_pick, result
     msgs.pop()
-    history = st.session_state.chat_history_store
-    history.messages = history.messages[:-2]  # the last question/answer pair
+    del st.session_state.chat_history_store[-2:]  # the last question/answer pair
     st.session_state.to_answer = question
 
 
@@ -631,12 +625,11 @@ else:
         st.session_state.to_answer = None
         used = st.session_state.answer_model or st.session_state.model_pick
         with st.chat_message("assistant"):
-            text, docs, seconds = stream_answer(question, used)
+            text, docs, seconds, ok = stream_answer(question, used)
             answer, followups = split_followups(text)
             sources = sources_label(docs)
-            history = st.session_state.chat_history_store.messages
-            if history and history[-1].type == "ai":
-                history[-1].content = answer  # keep follow-up suggestions out of the model's memory (fewer tokens)
+            if ok:  # remembered without the follow-up suggestions (fewer tokens next time)
+                st.session_state.chat_history_store += [HumanMessage(question), AIMessage(answer)]
             render_answer(answer)
             render_sources(sources)
             if docs:

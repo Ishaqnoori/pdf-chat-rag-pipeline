@@ -8,6 +8,7 @@ MAX_CHUNKS chunks, which takes a few milliseconds. The BM25 index is built once 
 import re
 from dataclasses import dataclass
 
+import faiss
 import numpy as np
 from langchain_core.callbacks import CallbackManagerForRetrieverRun
 from langchain_core.documents import Document
@@ -53,11 +54,41 @@ class BM25:
         return scores
 
 
+class VectorIndex:
+    """
+    Exact nearest-neighbour search over chunk embeddings (FAISS, L2 distance), the same search
+    LangChain's FAISS vector store did, without the langchain-community package it came from.
+    """
+
+    def __init__(self, chunks: list[Document], vectors, embeddings):
+        self.chunks = list(chunks)
+        self.embeddings = embeddings  # embeds the question at search time
+        vectors = np.asarray(vectors, dtype="float32")
+        self.index = faiss.IndexFlatL2(vectors.shape[1])
+        self.index.add(vectors)
+
+    @classmethod
+    def from_documents(cls, chunks: list[Document], embeddings) -> "VectorIndex":
+        return cls(chunks, embeddings.embed_documents([c.page_content for c in chunks]), embeddings)
+
+    def vectors(self) -> np.ndarray:
+        """The stored vectors, in chunk order (so indexes can be merged without new embedding calls)."""
+        return self.index.reconstruct_n(0, self.index.ntotal)
+
+    def similarity_search(self, query: str, k: int = 4) -> list[Document]:
+        k = min(k, self.index.ntotal)
+        if k <= 0:
+            return []
+        query_vector = np.asarray([self.embeddings.embed_query(query)], dtype="float32")
+        _, ids = self.index.search(query_vector, k)
+        return [self.chunks[i] for i in ids[0] if i >= 0]
+
+
 @dataclass
 class DocIndex:
     """Everything needed to search one PDF: chunks, their vectors and a keyword index."""
     chunks: list[Document]
-    vector_store: object  # FAISS
+    vector_store: object  # VectorIndex (anything with similarity_search(query, k))
     bm25: BM25
 
 
