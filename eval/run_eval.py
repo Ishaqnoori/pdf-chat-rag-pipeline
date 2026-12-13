@@ -26,8 +26,6 @@ from dotenv import load_dotenv  # noqa: E402
 
 load_dotenv(os.path.join(ROOT, ".env"))
 
-from langchain_core.chat_history import InMemoryChatMessageHistory  # noqa: E402
-
 from chain import get_conversational_chain  # noqa: E402
 from rag_pipeline import build_index, get_retriever  # noqa: E402
 from utils.citations import format_docs_with_citations, page_numbers  # noqa: E402
@@ -56,8 +54,8 @@ def answer_scores(index, cases, model):
     judge = get_llm(model)
     faithful = contains = with_expected = 0
     for case in cases:
-        chain = get_conversational_chain(get_retriever(index), lambda _: InMemoryChatMessageHistory(), model)
-        out = chain.invoke({"question": case["question"]}, config={"configurable": {"session_id": "eval"}})
+        chain = get_conversational_chain(get_retriever(index), model)
+        out = chain.invoke({"question": case["question"], "chat_history": []})
         answer, _ = split_followups(out["answer"])
         verdict = judge.invoke(JUDGE_PROMPT.format(context=format_docs_with_citations(out["docs"]), answer=answer))
         faithful += str(verdict.content).strip().upper().startswith("YES")

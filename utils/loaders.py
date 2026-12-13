@@ -1,6 +1,5 @@
 import io
 
-from langchain_community.document_loaders import PyPDFLoader
 from langchain_core.documents import Document
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from pypdf import PdfReader
@@ -25,6 +24,19 @@ def validate_pdf(data: bytes) -> None:
         raise ValueError(f"This PDF has {len(reader.pages)} pages. The limit is {MAX_PAGES}.")
 
 
+def _page_documents(file_path: str) -> list[Document]:
+    """One Document per page with text, numbered like the old PyPDFLoader (page is 0-indexed)."""
+    reader = PdfReader(file_path)
+    total = len(reader.pages)
+    documents = []
+    for n, page in enumerate(reader.pages):
+        text = (page.extract_text() or "").strip()
+        if text:
+            documents.append(Document(page_content=text, metadata={
+                "page": n, "page_label": reader.page_labels[n], "total_pages": total}))
+    return documents
+
+
 def _ocr_documents(file_path: str, allow_ocr) -> list:
     """Scanned PDF: read its text with OCR (Gemini), if the caller's usage limits allow it."""
     from utils.ocr import MAX_OCR_PAGES, ocr_pdf
@@ -40,7 +52,7 @@ def _ocr_documents(file_path: str, allow_ocr) -> list:
     pages = ocr_pdf(data)
     if not pages:
         raise ValueError("No readable text found in this PDF, even with text recognition.")
-    # page is 0-indexed like PyPDFLoader's, so citations stay consistent
+    # page is 0-indexed like the text pages', so citations stay consistent
     return [Document(page_content=t, metadata={"page": n - 1, "ocr": True}) for n, t in pages]
 
 
@@ -50,7 +62,7 @@ def load_and_split_pdf(file_path: str, source_name: str, chunk_size: int = 800, 
     Loads a PDF from disk and splits it into chunks. Raises ValueError with a user-safe message.
     allow_ocr: optional callable returning (ok, message), checked before spending OCR quota.
     """
-    documents = [d for d in PyPDFLoader(file_path).load() if d.page_content and d.page_content.strip()]
+    documents = _page_documents(file_path)
     if not documents:
         documents = _ocr_documents(file_path, allow_ocr)
 

@@ -1,9 +1,9 @@
-from langchain_community.vectorstores import FAISS
+import numpy as np
 from langchain_core.documents import Document
 
 from utils.embeddings import get_embeddings_model
 from utils.loaders import load_and_split_pdf
-from utils.retrieval import BM25, DocIndex, HybridRetriever, tokenize
+from utils.retrieval import BM25, DocIndex, HybridRetriever, VectorIndex, tokenize
 
 
 def build_index(pdf_path: str, source_name: str, allow_ocr=None) -> DocIndex:
@@ -14,7 +14,7 @@ def build_index(pdf_path: str, source_name: str, allow_ocr=None) -> DocIndex:
     chunks = load_and_split_pdf(pdf_path, source_name=source_name, allow_ocr=allow_ocr)
     for i, chunk in enumerate(chunks):
         chunk.metadata["chunk_id"] = i  # shared id so both searches can be fused
-    vector_store = FAISS.from_documents(chunks, get_embeddings_model())
+    vector_store = VectorIndex.from_documents(chunks, get_embeddings_model())
     bm25 = BM25([tokenize(c.page_content) for c in chunks])
     return DocIndex(chunks=chunks, vector_store=vector_store, bm25=bm25)
 
@@ -31,12 +31,10 @@ def merge_indexes(indexes: list[DocIndex]) -> DocIndex:
     """
     if len(indexes) == 1:
         return indexes[0]
-    chunks, pairs = [], []
+    chunks = []
     for idx in indexes:
-        vectors = idx.vector_store.index.reconstruct_n(0, idx.vector_store.index.ntotal)
-        for chunk, vector in zip(idx.chunks, vectors):
-            copy = Document(page_content=chunk.page_content, metadata={**chunk.metadata, "chunk_id": len(chunks)})
-            chunks.append(copy)
-            pairs.append((copy.page_content, vector.tolist()))
-    vector_store = FAISS.from_embeddings(pairs, get_embeddings_model(), metadatas=[c.metadata for c in chunks])
+        for chunk in idx.chunks:
+            chunks.append(Document(page_content=chunk.page_content, metadata={**chunk.metadata, "chunk_id": len(chunks)}))
+    vectors = np.vstack([idx.vector_store.vectors() for idx in indexes])
+    vector_store = VectorIndex(chunks, vectors, get_embeddings_model())
     return DocIndex(chunks=chunks, vector_store=vector_store, bm25=BM25([tokenize(c.page_content) for c in chunks]))
